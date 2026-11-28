@@ -20,7 +20,23 @@ model Project {
   clips      Clip[]
   subtitles  Subtitle[]
   overlays   Overlay[]
+  highlights Highlight[]
   exportJobs ExportJob[]
+}
+
+model Highlight {
+  id           String   @id @default(cuid())
+  projectId    String
+  startTime    Float
+  endTime      Float
+  score        Int      @default(0) // 0..100
+  category     String   @default("peak") // hype | funny | reaction | fail | peak
+  title        String
+  reason       String
+  sourceSignal String   @default("chat") // chat | heatmap | transcript | audio
+  createdAt    DateTime @default(now())
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
 }
 
 model Media {
@@ -96,6 +112,7 @@ model ExportJob {
   kind          String   @default("video") // video | audio | subtitle_file | import_url | prepare_media | asr
   status        String   @default("queued") // queued | running | completed | failed | cancelled
   progress      Int      @default(0)
+  stage         String?  // human-readable current stage key/text
   settings      String   @default("{}")
   outputMediaId String?
   error         String?

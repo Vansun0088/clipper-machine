@@ -15,6 +15,7 @@ export async function GET(
       clips: { orderBy: { createdAt: "asc" } },
       subtitles: { orderBy: { startTime: "asc" } },
       overlays: { orderBy: { createdAt: "asc" } },
+      highlights: { orderBy: [{ score: "desc" }, { startTime: "asc" }] },
       exportJobs: { orderBy: { createdAt: "desc" }, take: 10 },
     },
   });

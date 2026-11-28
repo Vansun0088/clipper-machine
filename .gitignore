@@ -45,3 +45,5 @@ next-env.d.ts
 /prisma/*.db
 /prisma/*.db-journal
 /.venv-asr/
+__pycache__/
+*.pyc

@@ -285,4 +285,149 @@ export function registerMediaJobHandlers(): void {
       registerProcess
     );
   });
+
+  registerJobHandler("import_segments", async (jobId, registerProcess) => {
+    const job = await prisma.exportJob.findUnique({ where: { id: jobId } });
+    if (!job) return;
+    const settings = JSON.parse(job.settings) as {
+      mediaId: string;
+      url: string;
+      quality?: "best" | "1080p" | "720p" | "480p" | "audio";
+      segments: Array<{
+        start: number;
+        end: number;
+        clips: Array<{ clipId: string; relStart: number; relEnd: number }>;
+      }>;
+    };
+
+    const tempDir = resolveStoragePath(buildStorageKey("temp", `seg_${jobId}`));
+    fs.mkdirSync(tempDir, { recursive: true });
+
+    const quality = settings.quality || "720p";
+    const formatMap: Record<string, string> = {
+      best: "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
+      "1080p":
+        "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/b[height<=1080]/b",
+      "720p":
+        "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/b[height<=720]/b",
+      "480p":
+        "bv*[height<=480][ext=mp4]+ba[ext=m4a]/b[height<=480][ext=mp4]/b[height<=480]/b",
+    };
+
+    try {
+      const partFiles: string[] = [];
+      let actualReelOffset = 0;
+      const totalSegs = Math.max(1, settings.segments.length);
+
+      for (let i = 0; i < settings.segments.length; i++) {
+        const seg = settings.segments[i];
+        const partOut = path.join(tempDir, `part_${i}.mp4`);
+        const basePct = 8 + Math.round((i / totalSegs) * 55);
+        await prisma.exportJob.update({
+          where: { id: jobId },
+          data: { progress: basePct },
+        });
+
+        const ytArgs = [
+          "--no-playlist",
+          "--newline",
+          "-f",
+          formatMap[quality] || formatMap["720p"],
+          "--merge-output-format",
+          "mp4",
+          "--download-sections",
+          `*${seg.start}-${seg.end}`,
+          "-o",
+          partOut,
+          settings.url,
+        ];
+
+        await runProcessWithProgress("yt-dlp", ytArgs, jobId, registerProcess);
+
+        // Locate actual saved file in tempDir matching part_${i}
+        const matched = fs
+          .readdirSync(tempDir)
+          .find((f) => f.startsWith(`part_${i}.`));
+        if (!matched) {
+          throw new Error(`Не удалось скачать сегмент ${i + 1}`);
+        }
+        const matchedPath = path.join(tempDir, matched);
+        partFiles.push(matchedPath);
+
+        const segProbe = await probeMedia(matchedPath);
+        const segDur = segProbe.duration || seg.end - seg.start;
+
+        // Re-align clips in this segment to exact probed duration
+        for (const c of seg.clips) {
+          const newStart = Number((actualReelOffset + Math.min(c.relStart, Math.max(0, segDur - 3))).toFixed(2));
+          const newEnd = Number((actualReelOffset + Math.min(segDur, Math.max(c.relStart + 3, c.relEnd))).toFixed(2));
+          await prisma.clip.update({
+            where: { id: c.clipId },
+            data: { startTime: newStart, endTime: newEnd },
+          });
+        }
+
+        actualReelOffset += segDur;
+      }
+
+      const finalKey = buildStorageKey(
+        "uploads",
+        `${job.projectId}_${settings.mediaId}.mp4`
+      );
+      const finalPath = resolveStoragePath(finalKey);
+
+      if (partFiles.length === 1) {
+        fs.copyFileSync(partFiles[0], finalPath);
+      } else {
+        await prisma.exportJob.update({
+          where: { id: jobId },
+          data: { progress: 66 },
+        });
+        const concatListPath = path.join(tempDir, "concat.txt");
+        const concatBody = partFiles
+          .map((p) => `file '${p.replace(/\\/g, "/").replace(/'/g, "'\\''")}'`)
+          .join("\n");
+        fs.writeFileSync(concatListPath, concatBody, "utf8");
+
+        await runProcessWithProgress(
+          "ffmpeg",
+          [
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            concatListPath,
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            finalPath,
+          ],
+          jobId,
+          registerProcess
+        );
+      }
+
+      await prisma.media.update({
+        where: { id: settings.mediaId },
+        data: { storageKey: finalKey },
+      });
+
+      await prepareSourceAndProxy(
+        jobId,
+        job.projectId,
+        settings.mediaId,
+        finalPath,
+        registerProcess
+      );
+    } finally {
+      try {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      } catch {
+        // ignore temp cleanup errors
+      }
+    }
+  });
 }
