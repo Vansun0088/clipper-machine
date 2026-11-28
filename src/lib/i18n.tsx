@@ -203,6 +203,8 @@ const dict = {
     highlightsApplyingImport: "Downloading selected segments only (saving traffic)...",
     highlightsCenterDesc: "Moments found without downloading the full stream. Select the best moments below — only the chosen fragments will be downloaded into the editor.",
     highlightsDownloadQuality: "Clip source quality",
+    highlightsOpenAtTs: "Open",
+    highlightsPlayFrom: "Play",
   },
   ru: {
     navHome: "Главная",
@@ -402,6 +404,8 @@ const dict = {
     highlightsApplyingImport: "Скачиваем только выбранные фрагменты (экономия трафика)...",
     highlightsCenterDesc: "Моменты найдены без скачивания всего стрима. Отметь нужные моменты галочками — в редактор скачаются только выбранные куски, а не весь стрим целиком.",
     highlightsDownloadQuality: "Качество нарезки",
+    highlightsOpenAtTs: "Открыть",
+    highlightsPlayFrom: "Смотреть",
   },
 } as const;
 

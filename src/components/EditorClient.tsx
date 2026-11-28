@@ -30,6 +30,8 @@ import {
   VolumeX,
   Upload,
   Flame,
+  ExternalLink,
+  Play,
 } from "lucide-react";
 import { formatBytes, formatDuration, formatStatusLabel } from "@/lib/format";
 import {
@@ -1467,6 +1469,40 @@ export default function EditorClient({ projectId }: { projectId: string }) {
     return Math.min(100, Math.max(0, Math.round(score <= 1 ? score * 100 : score)));
   }
 
+  function buildTimestampUrl(rawUrl: string, seconds: number): string | null {
+    const trimmed = rawUrl.trim();
+    if (!trimmed) return null;
+    try {
+      const u = new URL(trimmed);
+      const host = u.hostname.toLowerCase();
+      const sec = Math.max(0, Math.floor(seconds));
+      if (host.includes("twitch.tv") && u.pathname.includes("/videos/")) {
+        const h = Math.floor(sec / 3600);
+        const m = Math.floor((sec % 3600) / 60);
+        const s = sec % 60;
+        u.searchParams.set("t", `${h}h${m}m${s}s`);
+        return u.toString();
+      }
+      if (host.includes("youtube.com") || host.includes("youtu.be")) {
+        u.searchParams.set("t", `${sec}s`);
+        return u.toString();
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  function seekAndPlay(seconds: number) {
+    seekTo(seconds);
+    const v = videoRef.current;
+    if (v) {
+      v.play().catch(() => {});
+    }
+  }
+
+  const highlightSourceUrl = sourceMedia?.sourceUrl || highlightUrlInput;
+
   const tools: Array<{ id: ToolTab; label: string; icon: React.ReactNode }> = [
     { id: "highlights", label: t("highlightsTitle"), icon: <Flame className="w-4 h-4" /> },
     { id: "trim", label: t("toolTrim"), icon: <Scissors className="w-4 h-4" /> },
@@ -2078,6 +2114,10 @@ export default function EditorClient({ projectId }: { projectId: string }) {
                     <div className="grid sm:grid-cols-2 gap-2.5 max-h-[38vh] overflow-y-auto pr-1">
                       {highlights.map((h) => {
                         const checked = selectedHighlightIds.includes(h.id);
+                        const tsUrl = buildTimestampUrl(
+                          highlightSourceUrl,
+                          h.startTime
+                        );
                         return (
                           <label
                             key={h.id}
@@ -2108,14 +2148,28 @@ export default function EditorClient({ projectId }: { projectId: string }) {
                                 {formatHighlightScore(h.score)}%
                               </span>
                             </div>
-                            <div className="flex items-center gap-2 text-[11px] text-zinc-400">
-                              <span className="font-mono text-violet-300">
-                                {formatDuration(h.startTime)} –{" "}
-                                {formatDuration(h.endTime)}
-                              </span>
-                              <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300">
-                                {h.category}
-                              </span>
+                            <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400">
+                              <div className="flex items-center gap-2">
+                                <span className="font-mono text-violet-300">
+                                  {formatDuration(h.startTime)} –{" "}
+                                  {formatDuration(h.endTime)}
+                                </span>
+                                <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300">
+                                  {h.category}
+                                </span>
+                              </div>
+                              {tsUrl && (
+                                <a
+                                  href={tsUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-violet-500/15 hover:bg-violet-500/25 text-violet-300 transition-colors shrink-0"
+                                >
+                                  <ExternalLink className="w-3 h-3" />
+                                  <span>{t("highlightsOpenAtTs")}</span>
+                                </a>
+                              )}
                             </div>
                             <p className="text-[11px] text-zinc-400 leading-snug">
                               {h.reason}
@@ -3618,11 +3672,15 @@ export default function EditorClient({ projectId }: { projectId: string }) {
                   <div className="space-y-2 max-h-[340px] overflow-y-auto pr-1">
                     {highlights.map((h) => {
                       const checked = selectedHighlightIds.includes(h.id);
+                      const tsUrl = buildTimestampUrl(
+                        highlightSourceUrl,
+                        h.startTime
+                      );
                       return (
                         <div
                           key={h.id}
                           onClick={() => {
-                            if (playbackMedia) seekTo(h.startTime);
+                            if (playbackMedia) seekAndPlay(h.startTime);
                           }}
                           className={`p-2.5 rounded-lg border text-xs space-y-1.5 transition-colors cursor-pointer ${
                             checked
@@ -3654,14 +3712,43 @@ export default function EditorClient({ projectId }: { projectId: string }) {
                               {formatHighlightScore(h.score)}%
                             </span>
                           </div>
-                          <div className="flex items-center gap-2 text-[11px] text-zinc-400">
-                            <span className="font-mono text-violet-300">
-                              {formatDuration(h.startTime)} –{" "}
-                              {formatDuration(h.endTime)}
-                            </span>
-                            <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300">
-                              {h.category}
-                            </span>
+                          <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400">
+                            <div className="flex items-center gap-2">
+                              <span className="font-mono text-violet-300">
+                                {formatDuration(h.startTime)} –{" "}
+                                {formatDuration(h.endTime)}
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300">
+                                {h.category}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {playbackMedia && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    seekAndPlay(h.startTime);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 transition-colors cursor-pointer"
+                                >
+                                  <Play className="w-2.5 h-2.5" />
+                                  <span>{t("highlightsPlayFrom")}</span>
+                                </button>
+                              )}
+                              {tsUrl && (
+                                <a
+                                  href={tsUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-violet-500/15 hover:bg-violet-500/25 text-violet-300 transition-colors"
+                                >
+                                  <ExternalLink className="w-2.5 h-2.5" />
+                                  <span>{t("highlightsOpenAtTs")}</span>
+                                </a>
+                              )}
+                            </div>
                           </div>
                           <p className="text-[11px] text-zinc-400 leading-snug">
                             {h.reason}
