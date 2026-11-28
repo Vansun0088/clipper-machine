@@ -1,0 +1,106 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Project {
+  id            String      @id @default(cuid())
+  name          String
+  status        String      @default("draft") // draft | processing | ready | error
+  sourceMediaId String?
+  settings      String      @default("{}") // JSON: project-level presets, safe zones
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+
+  media      Media[]
+  clips      Clip[]
+  subtitles  Subtitle[]
+  overlays   Overlay[]
+  exportJobs ExportJob[]
+}
+
+model Media {
+  id         String   @id @default(cuid())
+  projectId  String
+  role       String   @default("source") // source | facecam | proxy | export_video | export_audio
+  type       String   @default("video")  // video | audio
+  sourceUrl  String?
+  storageKey String
+  duration   Float?
+  width      Int?
+  height     Int?
+  fps        Float?
+  format     String?
+  fileSize   Int?
+  status     String   @default("pending") // pending | uploading | processing | ready | error | cancelled
+  error      String?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+}
+
+model Clip {
+  id             String   @id @default(cuid())
+  projectId      String
+  name           String   @default("Clip 1")
+  startTime      Float    @default(0)
+  endTime        Float    @default(0)
+  aspectRatio    String   @default("9:16") // 9:16 | 1:1 | 16:9 | custom
+  cropSettings   String   @default("{}") // JSON: { x, y, scale, anchor, customWidth, customHeight }
+  exportSettings String   @default("{}") // JSON: { resolution, fps, bitrate, includeSubtitles, includeOverlays }
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+}
+
+model Subtitle {
+  id        String   @id @default(cuid())
+  projectId String
+  startTime Float
+  endTime   Float
+  text      String
+  words     String   @default("[]") // JSON: [{ word, start, end }]
+  style     String   @default("{}") // JSON: font, size, color, bgColor, bgOpacity, stroke, shadow, position, maxChars
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+}
+
+model Overlay {
+  id            String   @id @default(cuid())
+  projectId     String
+  type          String   // facecam | text
+  startTime     Float    @default(0)
+  endTime       Float    @default(0)
+  position      String   @default("{}") // JSON: { x, y, width, height, rotation, scale, layoutPreset, syncOffsetMs }
+  style         String   @default("{}") // JSON: font, size, color, bgColor, stroke, shadow, opacity
+  content       String   @default("")
+  sourceMediaId String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+}
+
+model ExportJob {
+  id            String   @id @default(cuid())
+  projectId     String
+  clipId        String?
+  kind          String   @default("video") // video | audio | subtitle_file | import_url | prepare_media | asr
+  status        String   @default("queued") // queued | running | completed | failed | cancelled
+  progress      Int      @default(0)
+  settings      String   @default("{}")
+  outputMediaId String?
+  error         String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+}

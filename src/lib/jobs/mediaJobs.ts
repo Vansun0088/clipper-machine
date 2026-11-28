@@ -1,0 +1,288 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { probeMedia } from "../ffmpeg";
+import { prisma } from "../prisma";
+import { buildStorageKey, resolveStoragePath } from "../storage";
+import { isJobCancelled, registerJobHandler } from "../worker";
+
+async function runProcessWithProgress(
+  cmd: string,
+  args: string[],
+  jobId: string,
+  registerProcess: (proc: ReturnType<typeof spawn>) => void,
+  onOutput?: (line: string) => void
+): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const proc = spawn(cmd, args, { windowsHide: true });
+    registerProcess(proc);
+
+    let stderr = "";
+    const handleChunk = (chunk: Buffer, isErr: boolean) => {
+      const text = chunk.toString();
+      if (isErr) stderr += text;
+      for (const line of text.split(/\r?\n/)) {
+        if (line.trim() && onOutput) onOutput(line);
+      }
+    };
+
+    proc.stdout.on("data", (d: Buffer) => handleChunk(d, false));
+    proc.stderr.on("data", (d: Buffer) => handleChunk(d, true));
+
+    proc.on("error", (err) => reject(err));
+    proc.on("close", (code) => {
+      if (isJobCancelled(jobId)) {
+        reject(new Error("Отменено пользователем"));
+        return;
+      }
+      if (code === 0) {
+        resolve();
+      } else {
+        const tail = stderr.trim().split(/\r?\n/).slice(-4).join(" | ");
+        reject(new Error(`${cmd} завершился с кодом ${code}: ${tail}`));
+      }
+    });
+  });
+}
+
+async function prepareSourceAndProxy(
+  jobId: string,
+  projectId: string,
+  mediaId: string,
+  sourcePath: string,
+  registerProcess: (proc: ReturnType<typeof spawn>) => void
+) {
+  await prisma.media.update({
+    where: { id: mediaId },
+    data: { status: "processing" },
+  });
+
+  const stat = fs.statSync(sourcePath);
+  const probe = await probeMedia(sourcePath);
+
+  await prisma.media.update({
+    where: { id: mediaId },
+    data: {
+      type: probe.hasVideo ? "video" : "audio",
+      duration: probe.duration,
+      width: probe.width,
+      height: probe.height,
+      fps: probe.fps,
+      format: probe.format,
+      fileSize: stat.size,
+      status: "ready",
+    },
+  });
+
+  const media = await prisma.media.findUnique({ where: { id: mediaId } });
+
+  // Only create default clip and set sourceMediaId for the main source video
+  if (media?.role === "source") {
+    const existingClip = await prisma.clip.findFirst({
+      where: { projectId },
+    });
+    if (!existingClip) {
+      await prisma.clip.create({
+        data: {
+          projectId,
+          name: "Клип 1",
+          startTime: 0,
+          endTime: probe.duration || 0,
+          aspectRatio: "9:16",
+          cropSettings: JSON.stringify({ x: 0, y: 0, scale: 1, anchor: "center" }),
+          exportSettings: JSON.stringify({
+            resolution: "1080p",
+            fps: "source",
+            quality: "high",
+            includeSubtitles: true,
+            includeOverlays: true,
+          }),
+        },
+      });
+    }
+  }
+
+  // Generate lightweight 720p proxy for smooth browser preview if video > 720p or non-mp4
+  const needsProxy =
+    probe.hasVideo &&
+    ((probe.height ?? 0) > 720 || probe.format !== "mov,mp4,m4a,3gp,3g2,mj2");
+
+  if (needsProxy) {
+    await prisma.exportJob.update({
+      where: { id: jobId },
+      data: { progress: 70 },
+    });
+
+    const proxyKey = buildStorageKey("proxies", `${projectId}_${mediaId}_proxy.mp4`);
+    const proxyPath = resolveStoragePath(proxyKey);
+
+    await runProcessWithProgress(
+      "ffmpeg",
+      [
+        "-y",
+        "-i",
+        sourcePath,
+        "-vf",
+        "scale=-2:'min(720,ih)'",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "26",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "+faststart",
+        proxyPath,
+      ],
+      jobId,
+      registerProcess
+    );
+
+    const proxyStat = fs.statSync(proxyPath);
+    const proxyProbe = await probeMedia(proxyPath);
+
+    await prisma.media.create({
+      data: {
+        projectId,
+        role: "proxy",
+        type: "video",
+        storageKey: proxyKey,
+        duration: proxyProbe.duration,
+        width: proxyProbe.width,
+        height: proxyProbe.height,
+        fps: proxyProbe.fps,
+        format: proxyProbe.format,
+        fileSize: proxyStat.size,
+        status: "ready",
+      },
+    });
+  }
+
+  await prisma.project.update({
+    where: { id: projectId },
+    data: {
+      status: "ready",
+      ...(media?.role === "source" ? { sourceMediaId: mediaId } : {}),
+    },
+  });
+
+  await prisma.exportJob.update({
+    where: { id: jobId },
+    data: { status: "completed", progress: 100, outputMediaId: mediaId },
+  });
+}
+
+export function registerMediaJobHandlers(): void {
+  registerJobHandler("prepare_media", async (jobId, registerProcess) => {
+    const job = await prisma.exportJob.findUnique({ where: { id: jobId } });
+    if (!job) return;
+    const settings = JSON.parse(job.settings) as { mediaId: string };
+    const media = await prisma.media.findUnique({
+      where: { id: settings.mediaId },
+    });
+    if (!media) throw new Error("Исходный медиафайл не найден");
+
+    const sourcePath = resolveStoragePath(media.storageKey);
+    await prisma.exportJob.update({
+      where: { id: jobId },
+      data: { progress: 30 },
+    });
+
+    await prepareSourceAndProxy(
+      jobId,
+      job.projectId,
+      media.id,
+      sourcePath,
+      registerProcess
+    );
+  });
+
+  registerJobHandler("import_url", async (jobId, registerProcess) => {
+    const job = await prisma.exportJob.findUnique({ where: { id: jobId } });
+    if (!job) return;
+    const settings = JSON.parse(job.settings) as {
+      mediaId: string;
+      url: string;
+      quality?: "best" | "1080p" | "720p" | "480p" | "audio";
+    };
+
+    const outputTemplate = resolveStoragePath(
+      buildStorageKey("uploads", `${job.projectId}_${settings.mediaId}.%(ext)s`)
+    );
+
+    const quality = settings.quality || "best";
+    const ytArgs: string[] = ["--no-playlist", "--newline"];
+
+    if (quality === "audio") {
+      ytArgs.push("-f", "ba[ext=m4a]/ba/b", "-x", "--audio-format", "mp3");
+    } else {
+      const formatMap: Record<string, string> = {
+        best: "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b",
+        "1080p":
+          "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/b[height<=1080]/b",
+        "720p":
+          "bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/b[height<=720]/b",
+        "480p":
+          "bv*[height<=480][ext=mp4]+ba[ext=m4a]/b[height<=480][ext=mp4]/b[height<=480]/b",
+      };
+      ytArgs.push(
+        "-f",
+        formatMap[quality] || formatMap.best,
+        "--merge-output-format",
+        "mp4"
+      );
+    }
+
+    ytArgs.push("-o", outputTemplate, settings.url);
+
+    let lastProgress = 5;
+    await runProcessWithProgress(
+      "yt-dlp",
+      ytArgs,
+      jobId,
+      registerProcess,
+      (line) => {
+        const match = line.match(/\[download\]\s+(\d+(?:\.\d+)?)%/);
+        if (match) {
+          const pct = Math.min(65, Math.max(5, Math.round(Number(match[1]) * 0.6)));
+          if (pct > lastProgress + 3) {
+            lastProgress = pct;
+            void prisma.exportJob.update({
+              where: { id: jobId },
+              data: { progress: pct },
+            });
+          }
+        }
+      }
+    );
+
+    // Locate downloaded file
+    const uploadsDir = path.dirname(outputTemplate);
+    const prefix = `${job.projectId}_${settings.mediaId}.`;
+    const files = fs.readdirSync(uploadsDir).filter((f) => f.startsWith(prefix));
+    if (files.length === 0) {
+      throw new Error("yt-dlp не сохранил файл. Возможно, источник недоступен.");
+    }
+
+    const finalFilename = files[0];
+    const storageKey = buildStorageKey("uploads", finalFilename);
+    const sourcePath = resolveStoragePath(storageKey);
+
+    await prisma.media.update({
+      where: { id: settings.mediaId },
+      data: { storageKey },
+    });
+
+    await prepareSourceAndProxy(
+      jobId,
+      job.projectId,
+      settings.mediaId,
+      sourcePath,
+      registerProcess
+    );
+  });
+}
