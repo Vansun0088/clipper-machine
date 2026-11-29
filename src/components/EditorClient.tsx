@@ -32,6 +32,10 @@ import {
   Flame,
   ExternalLink,
   Play,
+  ChevronLeft,
+  ChevronRight,
+  LayoutGrid,
+  X,
 } from "lucide-react";
 import { formatBytes, formatDuration, formatStatusLabel } from "@/lib/format";
 import {
@@ -64,6 +68,7 @@ import {
 import AntSlider from "./AntSlider";
 import AntPopconfirm from "./AntPopconfirm";
 import TimelinePanel from "./TimelinePanel";
+import SourcePreviewPlayer, { PreviewPlayerHandle } from "./SourcePreviewPlayer";
 
 type ToolTab =
   | "highlights"
@@ -130,17 +135,46 @@ export interface HighlightRecord {
   sourceSignal: string;
 }
 
+export interface ChildProjectSummary {
+  id: string;
+  name: string;
+  status: string;
+  settings: string;
+  createdAt: string;
+  media: Array<{
+    id: string;
+    role: string;
+    status: string;
+    duration: number | null;
+    error: string | null;
+  }>;
+  exportJobs: Array<{
+    id: string;
+    kind: string;
+    status: string;
+    progress: number;
+    error: string | null;
+  }>;
+}
+
 export interface ProjectData {
   id: string;
   name: string;
   status: string;
   sourceMediaId: string | null;
+  parentProjectId?: string | null;
   settings: string;
   media: MediaRecord[];
   clips: ClipRecord[];
   subtitles: SubtitleRecord[];
   overlays: OverlayRecord[];
   highlights?: HighlightRecord[];
+  children?: ChildProjectSummary[];
+  parent?: {
+    id: string;
+    name: string;
+    children: Array<{ id: string; name: string; status: string }>;
+  } | null;
 }
 
 function getAspectNumber(ratio: string, crop: CropSettings): number {
@@ -159,6 +193,7 @@ export default function EditorClient({ projectId }: { projectId: string }) {
   const router = useRouter();
   const searchParams = useSearchParams();
   const videoRef = useRef<HTMLVideoElement>(null);
+  const blurBgVideoRef = useRef<HTMLVideoElement>(null);
   const facecamVideoRef = useRef<HTMLVideoElement>(null);
   const customAudioRef = useRef<HTMLAudioElement>(null);
   const audioUploadRef = useRef<HTMLInputElement>(null);
@@ -200,6 +235,8 @@ export default function EditorClient({ projectId }: { projectId: string }) {
     anchor: "center",
     customWidth: 1080,
     customHeight: 1920,
+    fitMode: "cover",
+    blurAmount: 24,
   });
 
   const [subtitles, setSubtitles] = useState<SubtitleRecord[]>([]);
@@ -239,7 +276,7 @@ export default function EditorClient({ projectId }: { projectId: string }) {
   >("medium");
   const [highlightQuality, setHighlightQuality] = useState<
     "best" | "1080p" | "720p" | "480p"
-  >("720p");
+  >("1080p");
   const [highlightUrlInput, setHighlightUrlInput] = useState("");
   const [highlightJob, setHighlightJob] = useState<{
     id: string;
@@ -255,6 +292,17 @@ export default function EditorClient({ projectId }: { projectId: string }) {
     progress: number;
     error?: string | null;
   } | null>(null);
+  const previewPlayerRef = useRef<PreviewPlayerHandle>(null);
+  const [showHighlightsPicker, setShowHighlightsPicker] = useState(false);
+  const [reviewItems, setReviewItems] = useState<Array<{
+    highlightId: string;
+    title: string;
+    score: number;
+    startTime: number;
+    endTime: number;
+  }> | null>(null);
+  const [activeReviewId, setActiveReviewId] = useState<string | null>(null);
+  const [reviewCurrentTime, setReviewCurrentTime] = useState(0);
 
   const [facecam, setFacecam] = useState<{
     enabled: boolean;
@@ -580,11 +628,27 @@ export default function EditorClient({ projectId }: { projectId: string }) {
     return () => window.removeEventListener("keydown", onKeyDown);
   });
 
+  const shouldPollProcessing = Boolean(
+    project?.status === "processing" ||
+      project?.children?.some((c) => c.status === "processing")
+  );
+  useEffect(() => {
+    if (!shouldPollProcessing) return;
+    const id = window.setInterval(() => {
+      void fetchProject(project?.status === "processing");
+    }, 2500);
+    return () => window.clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shouldPollProcessing, project?.status, projectId]);
+
   function handleVideoTimeUpdate(e: React.SyntheticEvent<HTMLVideoElement>) {
     const tm = e.currentTarget.currentTime;
     setCurrentTime(tm);
     if (loopClip && endTime > startTime && tm >= endTime) {
       e.currentTarget.currentTime = startTime;
+      if (blurBgVideoRef.current) {
+        blurBgVideoRef.current.currentTime = startTime;
+      }
       if (facecamVideoRef.current && facecam.enabled) {
         const offset = facecam.sourceMode === "upload" ? facecam.syncOffsetSec : 0;
         facecamVideoRef.current.currentTime = Math.max(0, startTime + offset);
@@ -597,6 +661,7 @@ export default function EditorClient({ projectId }: { projectId: string }) {
 
   function togglePlay() {
     const v = videoRef.current;
+    const bg = blurBgVideoRef.current;
     const fc = facecamVideoRef.current;
     const a = customAudioRef.current;
     if (!v) return;
@@ -605,6 +670,10 @@ export default function EditorClient({ projectId }: { projectId: string }) {
         v.currentTime = startTime;
       }
       void v.play();
+      if (bg) {
+        bg.currentTime = v.currentTime;
+        void bg.play().catch(() => {});
+      }
       if (fc && facecam.enabled) {
         const offset = facecam.sourceMode === "upload" ? facecam.syncOffsetSec : 0;
         fc.currentTime = Math.max(0, v.currentTime + offset);
@@ -616,6 +685,7 @@ export default function EditorClient({ projectId }: { projectId: string }) {
       }
     } else {
       v.pause();
+      bg?.pause();
       fc?.pause();
       a?.pause();
     }
@@ -623,11 +693,15 @@ export default function EditorClient({ projectId }: { projectId: string }) {
 
   function seekTo(sec: number) {
     const v = videoRef.current;
+    const bg = blurBgVideoRef.current;
     const fc = facecamVideoRef.current;
     const a = customAudioRef.current;
     if (!v) return;
     const clamped = Math.max(0, Math.min(sec, duration || v.duration || 0));
     v.currentTime = clamped;
+    if (bg) {
+      bg.currentTime = clamped;
+    }
     if (fc && facecam.enabled) {
       const offset = facecam.sourceMode === "upload" ? facecam.syncOffsetSec : 0;
       fc.currentTime = Math.max(0, clamped + offset);
@@ -1409,16 +1483,36 @@ export default function EditorClient({ projectId }: { projectId: string }) {
     await fetch(`/api/jobs/${highlightJob.id}/cancel`, { method: "POST" });
   }
 
-  async function handleApplyHighlights() {
-    if (selectedHighlightIds.length === 0) return;
+  function handleOpenTimingReview() {
+    const selected = highlights.filter((h) => selectedHighlightIds.includes(h.id));
+    if (selected.length === 0) return;
+    const items = selected.map((h) => ({
+      highlightId: h.id,
+      title: h.title,
+      score: h.score,
+      startTime: Number(Math.max(0, h.startTime).toFixed(1)),
+      endTime: Number(Math.max(h.startTime + 5, h.endTime).toFixed(1)),
+    }));
+    setReviewItems(items);
+    setActiveReviewId(items[0]?.highlightId ?? null);
+    setReviewCurrentTime(items[0]?.startTime ?? 0);
+  }
+
+  async function handleConfirmApplyHighlights() {
+    if (!reviewItems || reviewItems.length === 0) return;
     setApplyingHighlights(true);
     setError(null);
+    setApplyImportJob(null);
     try {
       const res = await fetch(`/api/projects/${projectId}/highlights/apply`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          highlightIds: selectedHighlightIds,
+          items: reviewItems.map((i) => ({
+            highlightId: i.highlightId,
+            startTime: i.startTime,
+            endTime: i.endTime,
+          })),
           quality: highlightQuality,
         }),
       });
@@ -1426,42 +1520,13 @@ export default function EditorClient({ projectId }: { projectId: string }) {
       if (!res.ok) {
         throw new Error(data.error || "Failed to create clips");
       }
-      if (data.importJob) {
-        setApplyImportJob({
-          id: data.importJob.id,
-          status: data.importJob.status,
-          progress: data.importJob.progress ?? 0,
-        });
-        while (true) {
-          await new Promise((r) => setTimeout(r, 1000));
-          const jr = await fetch(`/api/jobs/${data.importJob.id}`);
-          if (!jr.ok) break;
-          const { job } = (await jr.json()) as {
-            job: {
-              id: string;
-              status: string;
-              progress: number;
-              error?: string | null;
-            };
-          };
-          setApplyImportJob(job);
-          if (
-            job.status === "completed" ||
-            job.status === "failed" ||
-            job.status === "cancelled"
-          ) {
-            if (job.error) setError(job.error);
-            break;
-          }
-        }
-      }
-      await fetchProject(true);
-      setActiveTab("trim");
+      setReviewItems(null);
+      setShowHighlightsPicker(false);
+      await fetchProject(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to create clips");
     } finally {
       setApplyingHighlights(false);
-      setApplyImportJob(null);
     }
   }
 
@@ -1532,7 +1597,47 @@ export default function EditorClient({ projectId }: { projectId: string }) {
           <span className="text-xs px-2 py-0.5 rounded bg-zinc-800 text-zinc-300 shrink-0">
             {formatStatusLabel(project.status, locale)}
           </span>
-          {project.clips.length > 0 && (
+          {project.parent ? (
+            <div className="hidden md:flex items-center gap-1.5 text-xs">
+              <Link
+                href={`/projects/${project.parent.id}`}
+                className="flex items-center gap-1 px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 transition-colors"
+              >
+                <LayoutGrid className="w-3.5 h-3.5 text-violet-400" />
+                <span>{t("galleryAllClips")}</span>
+              </Link>
+              {(() => {
+                const siblings = project.parent.children;
+                const idx = siblings.findIndex((s) => s.id === project.id);
+                const prev = idx > 0 ? siblings[idx - 1] : null;
+                const next =
+                  idx >= 0 && idx < siblings.length - 1 ? siblings[idx + 1] : null;
+                return (
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={!prev}
+                      onClick={() => prev && router.push(`/projects/${prev.id}`)}
+                      className="p-1 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-30 text-zinc-200 cursor-pointer"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                    </button>
+                    <span className="px-1.5 text-zinc-400 font-mono">
+                      {idx >= 0 ? `${idx + 1}/${siblings.length}` : ""}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={!next}
+                      onClick={() => next && router.push(`/projects/${next.id}`)}
+                      className="p-1 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-30 text-zinc-200 cursor-pointer"
+                    >
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                );
+              })()}
+            </div>
+          ) : project.clips.length > 0 ? (
             <div className="hidden md:flex items-center gap-1.5">
               <select
                 value={activeClipId || ""}
@@ -1557,7 +1662,7 @@ export default function EditorClient({ projectId }: { projectId: string }) {
                 <Plus className="w-3.5 h-3.5" />
               </button>
             </div>
-          )}
+          ) : null}
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
@@ -1698,7 +1803,9 @@ export default function EditorClient({ projectId }: { projectId: string }) {
                   targetDims.height,
                   crop
                 );
-                const isFormatMode = activeTab === "format";
+                const isBlurBgMode =
+                  crop.fitMode === "blur_bg" && !facecam.enabled;
+                const isFormatMode = activeTab === "format" && !isBlurBgMode;
                 const isFacecamRegionMode =
                   activeTab === "facecam" &&
                   facecam.enabled &&
@@ -1795,31 +1902,57 @@ export default function EditorClient({ projectId }: { projectId: string }) {
                         </div>
                       </div>
                     ) : (
-                      <video
-                        ref={videoRef}
-                        src={`/api/media/${playbackMedia.id}/stream`}
-                        style={
-                          isFullSourceView
-                            ? undefined
-                            : {
-                                objectPosition: `${objPosX} ${objPosY}`,
-                                transform: `scale(${crop.scale})`,
-                                transformOrigin: `${objPosX} ${objPosY}`,
-                              }
-                        }
-                        className={`w-full h-full select-none ${
-                          isFullSourceView ? "object-contain" : "object-cover"
-                        }`}
-                        onPlay={() => setPlaying(true)}
-                        onPause={() => setPlaying(false)}
-                        onTimeUpdate={handleVideoTimeUpdate}
-                        onLoadedMetadata={(e) => {
-                          if (e.currentTarget.duration) {
-                            setDuration(e.currentTarget.duration);
-                            if (endTime === 0) setEndTime(e.currentTarget.duration);
+                      <>
+                        {isBlurBgMode && (
+                          <video
+                            ref={blurBgVideoRef}
+                            src={`/api/media/${playbackMedia.id}/stream`}
+                            muted
+                            playsInline
+                            style={{
+                              filter: `blur(${crop.blurAmount ?? 24}px) brightness(0.8)`,
+                            }}
+                            className="absolute inset-0 w-full h-full object-cover scale-110 pointer-events-none select-none"
+                          />
+                        )}
+                        <video
+                          ref={videoRef}
+                          src={`/api/media/${playbackMedia.id}/stream`}
+                          style={
+                            isFullSourceView || isBlurBgMode
+                              ? undefined
+                              : {
+                                  objectPosition: `${objPosX} ${objPosY}`,
+                                  transform: `scale(${crop.scale})`,
+                                  transformOrigin: `${objPosX} ${objPosY}`,
+                                }
                           }
-                        }}
-                      />
+                          className={`relative z-[1] w-full h-full select-none ${
+                            isFullSourceView || isBlurBgMode
+                              ? "object-contain"
+                              : "object-cover"
+                          }`}
+                          onPlay={() => {
+                            setPlaying(true);
+                            if (blurBgVideoRef.current && videoRef.current) {
+                              blurBgVideoRef.current.currentTime =
+                                videoRef.current.currentTime;
+                              void blurBgVideoRef.current.play().catch(() => {});
+                            }
+                          }}
+                          onPause={() => {
+                            setPlaying(false);
+                            blurBgVideoRef.current?.pause();
+                          }}
+                          onTimeUpdate={handleVideoTimeUpdate}
+                          onLoadedMetadata={(e) => {
+                            if (e.currentTarget.duration) {
+                              setDuration(e.currentTarget.duration);
+                              if (endTime === 0) setEndTime(e.currentTarget.duration);
+                            }
+                          }}
+                        />
+                      </>
                     )}
                     {customAudioMediaId && (
                       <audio
@@ -2093,6 +2226,107 @@ export default function EditorClient({ projectId }: { projectId: string }) {
                   </div>
                 );
               })()
+            ) : project.children &&
+              project.children.length > 0 &&
+              !showHighlightsPicker ? (
+              <div className="w-full max-w-3xl max-h-full overflow-y-auto rounded-2xl border border-zinc-800 bg-zinc-900/80 p-5 space-y-4">
+                <div className="flex items-center justify-between gap-3">
+                  <h2 className="text-base font-semibold flex items-center gap-2">
+                    <LayoutGrid className="w-5 h-5 text-violet-400" />
+                    <span>
+                      {t("galleryTitle")} ({project.children.length})
+                    </span>
+                  </h2>
+                  {highlights.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowHighlightsPicker(true)}
+                      className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-200 flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>{t("galleryMoreHighlights")}</span>
+                    </button>
+                  )}
+                </div>
+                <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                  {project.children.map((c) => {
+                    const job = c.exportJobs?.[0];
+                    const mediaItem = c.media?.find((m) => m.role === "source");
+                    let scoreVal: number | null = null;
+                    try {
+                      const cs = JSON.parse(c.settings || "{}") as {
+                        score?: number;
+                      };
+                      if (typeof cs.score === "number") scoreVal = cs.score;
+                    } catch {
+                      // ignore
+                    }
+                    const isProcessing = c.status === "processing";
+                    const isReady = c.status === "ready";
+                    const pct = job?.progress ?? (isReady ? 100 : 5);
+                    return (
+                      <div
+                        key={c.id}
+                        className="rounded-xl border border-zinc-800 bg-zinc-950/90 p-3.5 flex flex-col justify-between gap-3"
+                      >
+                        <div className="space-y-1.5">
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="text-xs font-medium text-zinc-100 line-clamp-2">
+                              {c.name}
+                            </span>
+                            {scoreVal !== null && (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[11px] font-semibold shrink-0">
+                                {formatHighlightScore(scoreVal)}%
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                            <span>{formatStatusLabel(c.status, locale)}</span>
+                            <span>
+                              {mediaItem?.duration
+                                ? formatDuration(mediaItem.duration)
+                                : "—"}
+                            </span>
+                          </div>
+                          {isProcessing && (
+                            <div className="h-1.5 w-full bg-zinc-800 rounded-full overflow-hidden">
+                              <div
+                                className="h-full bg-violet-500 transition-all duration-300"
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                          )}
+                          {c.status === "error" && (job?.error || mediaItem?.error) && (
+                            <p className="text-[11px] text-red-400 line-clamp-2">
+                              {job?.error || mediaItem?.error}
+                            </p>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <Link
+                            href={`/projects/${c.id}`}
+                            className={`flex-1 text-center py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                              isReady
+                                ? "bg-violet-600 hover:bg-violet-500 text-white"
+                                : "bg-zinc-800 hover:bg-zinc-700 text-zinc-200"
+                            }`}
+                          >
+                            {t("galleryEditClip")}
+                          </Link>
+                          {isReady && (
+                            <Link
+                              href={`/projects/${c.id}/export`}
+                              className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                            </Link>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
             ) : highlights.length > 0 || activeTab === "highlights" ? (
               <div className="w-full max-w-2xl max-h-full overflow-y-auto rounded-2xl border border-zinc-800 bg-zinc-900/80 p-5 space-y-4">
                 <div className="flex items-start justify-between gap-3">
@@ -2107,6 +2341,15 @@ export default function EditorClient({ projectId }: { projectId: string }) {
                       {t("highlightsCenterDesc")}
                     </p>
                   </div>
+                  {project.children && project.children.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowHighlightsPicker(false)}
+                      className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-200 shrink-0 cursor-pointer"
+                    >
+                      {t("galleryAllClips")} ({project.children.length})
+                    </button>
+                  )}
                 </div>
 
                 {highlights.length > 0 ? (
@@ -2202,7 +2445,7 @@ export default function EditorClient({ projectId }: { projectId: string }) {
                         disabled={
                           applyingHighlights || selectedHighlightIds.length === 0
                         }
-                        onClick={() => void handleApplyHighlights()}
+                        onClick={handleOpenTimingReview}
                         className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-medium flex items-center gap-2 cursor-pointer"
                       >
                         {applyingHighlights ? (
@@ -2450,6 +2693,63 @@ export default function EditorClient({ projectId }: { projectId: string }) {
               )}
 
               <div className="space-y-2">
+                <div className="text-xs text-zinc-400">{t("fitModeLabel")}</div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCrop((c) => ({ ...c, fitMode: "cover" }));
+                      setDirty(true);
+                    }}
+                    className={`px-3 py-2 rounded-lg text-xs font-medium border cursor-pointer ${
+                      (crop.fitMode ?? "cover") === "cover"
+                        ? "bg-violet-600/20 border-violet-500 text-violet-300"
+                        : "bg-zinc-950 border-zinc-800 text-zinc-300 hover:border-zinc-700"
+                    }`}
+                  >
+                    {t("fitModeCover")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCrop((c) => ({
+                        ...c,
+                        fitMode: "blur_bg",
+                        blurAmount: c.blurAmount ?? 24,
+                      }));
+                      setDirty(true);
+                    }}
+                    className={`px-3 py-2 rounded-lg text-xs font-medium border cursor-pointer ${
+                      crop.fitMode === "blur_bg"
+                        ? "bg-violet-600/20 border-violet-500 text-violet-300"
+                        : "bg-zinc-950 border-zinc-800 text-zinc-300 hover:border-zinc-700"
+                    }`}
+                  >
+                    {t("fitModeBlurBg")}
+                  </button>
+                </div>
+              </div>
+
+              {crop.fitMode === "blur_bg" ? (
+                <div className="space-y-2">
+                  <div className="flex justify-between text-xs">
+                    <span className="text-zinc-400">{t("blurStrengthLabel")}</span>
+                    <span className="font-mono">{crop.blurAmount ?? 24}px</span>
+                  </div>
+                  <AntSlider
+                    min={8}
+                    max={45}
+                    step={1}
+                    value={crop.blurAmount ?? 24}
+                    onChange={(v) => {
+                      setCrop((c) => ({ ...c, blurAmount: v }));
+                      setDirty(true);
+                    }}
+                  />
+                </div>
+              ) : (
+                <>
+              <div className="space-y-2">
                 <div className="flex justify-between text-xs">
                   <span className="text-zinc-400">{t("zoomScale")}</span>
                   <span className="font-mono">{crop.scale.toFixed(2)}×</span>
@@ -2514,6 +2814,8 @@ export default function EditorClient({ projectId }: { projectId: string }) {
                 </label>
               </div>
               <p className="text-[11px] text-zinc-500">{t("panHint")}</p>
+                </>
+              )}
             </div>
           )}
 
@@ -3763,7 +4065,7 @@ export default function EditorClient({ projectId }: { projectId: string }) {
                     disabled={
                       applyingHighlights || selectedHighlightIds.length === 0
                     }
-                    onClick={() => void handleApplyHighlights()}
+                    onClick={handleOpenTimingReview}
                     className="w-full py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer"
                   >
                     {applyingHighlights ? (
@@ -4107,6 +4409,307 @@ export default function EditorClient({ projectId }: { projectId: string }) {
           )}
         </aside>
       </div>
+
+      {reviewItems && reviewItems.length > 0 && (
+        <div
+          onClick={() => !applyingHighlights && setReviewItems(null)}
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-4xl max-h-[90vh] flex flex-col rounded-2xl border border-zinc-800 bg-zinc-900 shadow-2xl overflow-hidden"
+          >
+            <div className="px-5 py-3.5 border-b border-zinc-800 flex items-center justify-between gap-4">
+              <div>
+                <h3 className="text-sm font-semibold flex items-center gap-2">
+                  <Flame className="w-4 h-4 text-violet-400" />
+                  <span>{t("reviewModalTitle")}</span>
+                </h3>
+                <p className="text-xs text-zinc-400">{t("reviewModalDesc")}</p>
+              </div>
+              <button
+                type="button"
+                disabled={applyingHighlights}
+                onClick={() => setReviewItems(null)}
+                className="p-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {(() => {
+              const activeItem =
+                reviewItems.find((i) => i.highlightId === activeReviewId) ||
+                reviewItems[0];
+              const updateActiveItem = (
+                patch: Partial<typeof activeItem>
+              ) => {
+                setReviewItems((prev) =>
+                  prev
+                    ? prev.map((it) =>
+                        it.highlightId === activeItem.highlightId
+                          ? { ...it, ...patch }
+                          : it
+                      )
+                    : prev
+                );
+              };
+
+              return (
+                <div className="flex-1 min-h-0 grid md:grid-cols-[260px_1fr] overflow-hidden">
+                  <div className="border-b md:border-b-0 md:border-r border-zinc-800 p-3 space-y-2 overflow-y-auto max-h-[30vh] md:max-h-none">
+                    {reviewItems.map((it, idx) => {
+                      const isActive = it.highlightId === activeItem.highlightId;
+                      return (
+                        <button
+                          key={it.highlightId}
+                          type="button"
+                          onClick={() => {
+                            setActiveReviewId(it.highlightId);
+                            previewPlayerRef.current?.seekTo(it.startTime);
+                          }}
+                          className={`w-full text-left p-2.5 rounded-xl border text-xs space-y-1 transition-colors cursor-pointer ${
+                            isActive
+                              ? "border-violet-500 bg-violet-500/15"
+                              : "border-zinc-800 bg-zinc-950 hover:border-zinc-700"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium text-zinc-100 truncate">
+                              {idx + 1}. {it.title}
+                            </span>
+                            <span className="text-[11px] text-emerald-300 font-semibold shrink-0">
+                              {formatHighlightScore(it.score)}%
+                            </span>
+                          </div>
+                          <div className="text-[11px] font-mono text-violet-300">
+                            {formatDuration(it.startTime)} –{" "}
+                            {formatDuration(it.endTime)} (
+                            {Math.round(it.endTime - it.startTime)}s)
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="p-4 space-y-3 overflow-y-auto">
+                    <SourcePreviewPlayer
+                      ref={previewPlayerRef}
+                      url={highlightSourceUrl}
+                      localSrc={
+                        sourceMedia?.status === "ready" && playbackMedia
+                          ? `/api/media/${playbackMedia.id}/stream`
+                          : null
+                      }
+                      initialTime={activeItem.startTime}
+                      onTime={(sec) => setReviewCurrentTime(sec)}
+                    />
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            previewPlayerRef.current?.seekTo(activeItem.startTime);
+                            previewPlayerRef.current?.play();
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white font-medium flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Play className="w-3.5 h-3.5" />
+                          <span>{t("reviewPreviewRange")}</span>
+                        </button>
+                        <span className="font-mono text-zinc-400">
+                          {formatDuration(reviewCurrentTime)}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const cur =
+                              previewPlayerRef.current?.getCurrentTime() ??
+                              reviewCurrentTime;
+                            const nextStart = Number(Math.max(0, cur).toFixed(1));
+                            updateActiveItem({
+                              startTime: nextStart,
+                              endTime: Math.max(nextStart + 5, activeItem.endTime),
+                            });
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 cursor-pointer"
+                        >
+                          {t("reviewSetStartCurrent")}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const cur =
+                              previewPlayerRef.current?.getCurrentTime() ??
+                              reviewCurrentTime;
+                            const nextEnd = Number(
+                              Math.max(activeItem.startTime + 5, cur).toFixed(1)
+                            );
+                            updateActiveItem({ endTime: nextEnd });
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 cursor-pointer"
+                        >
+                          {t("reviewSetEndCurrent")}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3 text-xs">
+                      <div className="space-y-1">
+                        <span className="text-zinc-400">{t("startSec")}</span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const ns = Number(
+                                Math.max(0, activeItem.startTime - 5).toFixed(1)
+                              );
+                              updateActiveItem({ startTime: ns });
+                              previewPlayerRef.current?.seekTo(ns);
+                            }}
+                            className="px-2 py-1.5 rounded bg-zinc-800 hover:bg-zinc-700 cursor-pointer"
+                          >
+                            -5s
+                          </button>
+                          <input
+                            type="number"
+                            step={0.5}
+                            min={0}
+                            value={activeItem.startTime}
+                            onChange={(e) => {
+                              const v = Math.max(0, Number(e.target.value) || 0);
+                              updateActiveItem({
+                                startTime: v,
+                                endTime: Math.max(v + 3, activeItem.endTime),
+                              });
+                            }}
+                            className="w-full rounded bg-zinc-950 border border-zinc-800 px-2.5 py-1.5 font-mono"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const ns = Number(
+                                Math.min(
+                                  activeItem.endTime - 3,
+                                  activeItem.startTime + 5
+                                ).toFixed(1)
+                              );
+                              updateActiveItem({ startTime: ns });
+                              previewPlayerRef.current?.seekTo(ns);
+                            }}
+                            className="px-2 py-1.5 rounded bg-zinc-800 hover:bg-zinc-700 cursor-pointer"
+                          >
+                            +5s
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="space-y-1">
+                        <span className="text-zinc-400">{t("endSec")}</span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const ne = Number(
+                                Math.max(
+                                  activeItem.startTime + 3,
+                                  activeItem.endTime - 5
+                                ).toFixed(1)
+                              );
+                              updateActiveItem({ endTime: ne });
+                            }}
+                            className="px-2 py-1.5 rounded bg-zinc-800 hover:bg-zinc-700 cursor-pointer"
+                          >
+                            -5s
+                          </button>
+                          <input
+                            type="number"
+                            step={0.5}
+                            min={activeItem.startTime + 3}
+                            value={activeItem.endTime}
+                            onChange={(e) => {
+                              const v = Math.max(
+                                activeItem.startTime + 3,
+                                Number(e.target.value) || 0
+                              );
+                              updateActiveItem({ endTime: v });
+                            }}
+                            className="w-full rounded bg-zinc-950 border border-zinc-800 px-2.5 py-1.5 font-mono"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const ne = Number(
+                                (activeItem.endTime + 5).toFixed(1)
+                              );
+                              updateActiveItem({ endTime: ne });
+                            }}
+                            className="px-2 py-1.5 rounded bg-zinc-800 hover:bg-zinc-700 cursor-pointer"
+                          >
+                            +5s
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
+            <div className="px-5 py-3.5 border-t border-zinc-800 flex flex-wrap items-center justify-between gap-3">
+              <label className="flex items-center gap-2 text-xs text-zinc-400">
+                <span>{t("highlightsDownloadQuality")}:</span>
+                <select
+                  value={highlightQuality}
+                  onChange={(e) =>
+                    setHighlightQuality(
+                      e.target.value as "best" | "1080p" | "720p" | "480p"
+                    )
+                  }
+                  className="rounded bg-zinc-950 border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-200"
+                >
+                  <option value="best">{t("qBest")}</option>
+                  <option value="1080p">{t("q1080")}</option>
+                  <option value="720p">{t("q720")}</option>
+                  <option value="480p">{t("q480")}</option>
+                </select>
+              </label>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={applyingHighlights}
+                  onClick={() => setReviewItems(null)}
+                  className="px-4 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-200 cursor-pointer"
+                >
+                  {t("cancel")}
+                </button>
+                <button
+                  type="button"
+                  disabled={applyingHighlights}
+                  onClick={() => void handleConfirmApplyHighlights()}
+                  className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-medium text-white flex items-center gap-2 cursor-pointer"
+                >
+                  {applyingHighlights ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>{t("highlightsCreatingClips")}</span>
+                    </>
+                  ) : (
+                    <span>
+                      {t("reviewDownloadBtn")} ({reviewItems.length})
+                    </span>
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

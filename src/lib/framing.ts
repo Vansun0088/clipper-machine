@@ -7,10 +7,12 @@ export interface CropSettings {
   anchor?: "center" | "top" | "bottom" | "custom";
   customWidth?: number;
   customHeight?: number;
+  fitMode?: "cover" | "blur_bg";
+  blurAmount?: number; // 8..45, default 24
 }
 
 export function parseCropSettings(raw?: string | null): CropSettings {
-  if (!raw) return { x: 0, y: 0, scale: 1, anchor: "center" };
+  if (!raw) return { x: 0, y: 0, scale: 1, anchor: "center", fitMode: "cover", blurAmount: 24 };
   try {
     const parsed = JSON.parse(raw) as Partial<CropSettings>;
     return {
@@ -23,9 +25,14 @@ export function parseCropSettings(raw?: string | null): CropSettings {
       anchor: parsed.anchor ?? "center",
       customWidth: parsed.customWidth,
       customHeight: parsed.customHeight,
+      fitMode: parsed.fitMode === "blur_bg" ? "blur_bg" : "cover",
+      blurAmount:
+        typeof parsed.blurAmount === "number"
+          ? Math.max(8, Math.min(45, Math.round(parsed.blurAmount)))
+          : 24,
     };
   } catch {
-    return { x: 0, y: 0, scale: 1, anchor: "center" };
+    return { x: 0, y: 0, scale: 1, anchor: "center", fitMode: "cover", blurAmount: 24 };
   }
 }
 
@@ -88,6 +95,38 @@ export function buildFfmpegCropFilter(
   const cropY = Math.round(((crop.y + 1) / 2) * maxOffsetY);
 
   return `scale=${scaledW}:${scaledH},crop=${targetW}:${targetH}:${cropX}:${cropY},setsar=1`;
+}
+
+/**
+ * Build FFmpeg filter_complex parts that fit the entire source video inside
+ * targetW x targetH over a blurred, darkened copy of the same video.
+ */
+export function buildFfmpegBlurBgFilterComplex(
+  inputLabel: string,
+  outputLabel: string,
+  sourceW: number,
+  sourceH: number,
+  targetW: number,
+  targetH: number,
+  crop: CropSettings
+): string[] {
+  const sigma = Math.max(8, Math.min(45, Math.round(crop.blurAmount ?? 24)));
+  const bgCover = buildFfmpegCropFilter(sourceW, sourceH, targetW, targetH, {
+    x: 0,
+    y: 0,
+    scale: 1,
+  });
+
+  const fitScale = Math.min(targetW / Math.max(1, sourceW), targetH / Math.max(1, sourceH));
+  const fgW = Math.max(2, Math.min(targetW, Math.round((sourceW * fitScale) / 2) * 2));
+  const fgH = Math.max(2, Math.min(targetH, Math.round((sourceH * fitScale) / 2) * 2));
+
+  return [
+    `${inputLabel}split=2[vbg_in][vfg_in]`,
+    `[vbg_in]${bgCover},gblur=sigma=${sigma},eq=brightness=-0.08[vbg]`,
+    `[vfg_in]scale=${fgW}:${fgH},setsar=1[vfg]`,
+    `[vbg][vfg]overlay=(W-w)/2:(H-h)/2:shortest=1${outputLabel}`,
+  ];
 }
 
 export function estimateFileSizeBytes(

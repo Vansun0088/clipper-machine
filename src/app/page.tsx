@@ -22,6 +22,7 @@ interface ProjectItem {
   name: string;
   status: string;
   updatedAt: string;
+  _count?: { children: number };
   media: Array<{ duration: number | null; width: number | null; height: number | null }>;
 }
 
@@ -34,10 +35,13 @@ export default function HomePage() {
   const [urlInput, setUrlInput] = useState("");
   const [urlQuality, setUrlQuality] = useState<
     "best" | "1080p" | "720p" | "480p" | "audio"
-  >("best");
+  >("1080p");
   const [highlightSensitivity, setHighlightSensitivity] = useState<
     "low" | "medium" | "high"
   >("medium");
+  const [urlModalMode, setUrlModalMode] = useState<
+    "highlights" | "import" | null
+  >(null);
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
   const [statusText, setStatusText] = useState<string | null>(null);
@@ -148,9 +152,9 @@ export default function HomePage() {
     }
   }
 
-  async function handleUrlImport(e: React.FormEvent) {
-    e.preventDefault();
+  async function handleUrlImport() {
     if (!urlInput.trim()) return;
+    setUrlModalMode(null);
     setError(null);
     setBusy(true);
     setProgress(5);
@@ -175,6 +179,7 @@ export default function HomePage() {
 
   async function handleAnalyzeHighlights() {
     if (!urlInput.trim()) return;
+    setUrlModalMode(null);
     setError(null);
     setBusy(true);
     setProgress(5);
@@ -269,7 +274,10 @@ export default function HomePage() {
 
         {/* URL Import box */}
         <form
-          onSubmit={handleUrlImport}
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (urlInput.trim() && !busy) setUrlModalMode("import");
+          }}
           className="rounded-2xl border border-zinc-800 bg-zinc-900/50 p-6 flex flex-col justify-between gap-4"
         >
           <div className="space-y-2">
@@ -289,47 +297,11 @@ export default function HomePage() {
               placeholder="https://www.youtube.com/watch?v=..."
               className="w-full rounded-lg bg-zinc-950 border border-zinc-800 px-3 py-2.5 text-sm focus:outline-none focus:border-violet-500"
             />
-            <label className="flex items-center justify-between gap-2 text-xs text-zinc-400">
-              <span>{t("sourceQuality")}</span>
-              <select
-                disabled={busy}
-                value={urlQuality}
-                onChange={(e) =>
-                  setUrlQuality(
-                    e.target.value as "best" | "1080p" | "720p" | "480p" | "audio"
-                  )
-                }
-                className="rounded-lg bg-zinc-950 border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-200"
-              >
-                <option value="best">{t("qBest")}</option>
-                <option value="1080p">{t("q1080")}</option>
-                <option value="720p">{t("q720")}</option>
-                <option value="480p">{t("q480")}</option>
-                <option value="audio">{t("qAudio")}</option>
-              </select>
-            </label>
-            <label className="flex items-center justify-between gap-2 text-xs text-zinc-400">
-              <span>{t("highlightsSensitivity")}</span>
-              <select
-                disabled={busy}
-                value={highlightSensitivity}
-                onChange={(e) =>
-                  setHighlightSensitivity(
-                    e.target.value as "low" | "medium" | "high"
-                  )
-                }
-                className="rounded-lg bg-zinc-950 border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-200"
-              >
-                <option value="low">{t("highlightsSensLow")}</option>
-                <option value="medium">{t("highlightsSensMedium")}</option>
-                <option value="high">{t("highlightsSensHigh")}</option>
-              </select>
-            </label>
             <div className="flex flex-col sm:flex-row gap-2">
               <button
                 type="button"
                 disabled={busy || !urlInput.trim()}
-                onClick={() => void handleAnalyzeHighlights()}
+                onClick={() => setUrlModalMode("highlights")}
                 className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white disabled:opacity-50 text-xs sm:text-sm font-medium transition-colors cursor-pointer"
               >
                 <Sparkles className="w-4 h-4 shrink-0" />
@@ -345,6 +317,111 @@ export default function HomePage() {
             </div>
           </div>
         </form>
+
+        {urlModalMode && (
+          <div
+            onClick={() => setUrlModalMode(null)}
+            className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md rounded-2xl border border-zinc-800 bg-zinc-900 p-6 space-y-4 shadow-2xl"
+            >
+              <div className="space-y-1">
+                <h3 className="text-base font-semibold flex items-center gap-2">
+                  {urlModalMode === "highlights" ? (
+                    <>
+                      <Sparkles className="w-4 h-4 text-violet-400" />
+                      <span>{t("highlightsTitle")}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Link2 className="w-4 h-4 text-violet-400" />
+                      <span>{t("createFromUrl")}</span>
+                    </>
+                  )}
+                </h3>
+                <p className="text-xs text-zinc-400">
+                  {urlModalMode === "highlights"
+                    ? t("highlightsModalDesc")
+                    : t("urlImportModalDesc")}
+                </p>
+              </div>
+
+              {urlModalMode === "highlights" ? (
+                <label className="block space-y-1.5 text-xs">
+                  <span className="text-zinc-300 font-medium">
+                    {t("highlightsSensitivity")}
+                  </span>
+                  <select
+                    value={highlightSensitivity}
+                    onChange={(e) =>
+                      setHighlightSensitivity(
+                        e.target.value as "low" | "medium" | "high"
+                      )
+                    }
+                    className="w-full rounded-lg bg-zinc-950 border border-zinc-800 px-3 py-2 text-sm text-zinc-100 focus:outline-none focus:border-violet-500"
+                  >
+                    <option value="low">{t("highlightsSensLow")}</option>
+                    <option value="medium">{t("highlightsSensMedium")}</option>
+                    <option value="high">{t("highlightsSensHigh")}</option>
+                  </select>
+                </label>
+              ) : (
+                <label className="block space-y-1.5 text-xs">
+                  <span className="text-zinc-300 font-medium">
+                    {t("sourceQuality")}
+                  </span>
+                  <select
+                    value={urlQuality}
+                    onChange={(e) =>
+                      setUrlQuality(
+                        e.target.value as
+                          | "best"
+                          | "1080p"
+                          | "720p"
+                          | "480p"
+                          | "audio"
+                      )
+                    }
+                    className="w-full rounded-lg bg-zinc-950 border border-zinc-800 px-3 py-2 text-sm text-zinc-100 focus:outline-none focus:border-violet-500"
+                  >
+                    <option value="1080p">{t("q1080")}</option>
+                    <option value="best">{t("qBest")}</option>
+                    <option value="720p">{t("q720")}</option>
+                    <option value="480p">{t("q480")}</option>
+                    <option value="audio">{t("qAudio")}</option>
+                  </select>
+                </label>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setUrlModalMode(null)}
+                  className="px-4 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-200 cursor-pointer"
+                >
+                  {t("cancel")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (urlModalMode === "highlights") {
+                      void handleAnalyzeHighlights();
+                    } else {
+                      void handleUrlImport();
+                    }
+                  }}
+                  className="px-4 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 text-xs font-medium text-white cursor-pointer"
+                >
+                  {urlModalMode === "highlights"
+                    ? t("highlightsFindBtn")
+                    : t("createFromUrl")}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </section>
 
       {busy && (
@@ -418,7 +495,11 @@ export default function HomePage() {
                     </span>
                   </div>
                   <div className="text-xs text-zinc-400 flex items-center justify-between">
-                    <span>{formatDuration(media?.duration)}</span>
+                    <span>
+                      {p._count && p._count.children > 0
+                        ? `${p._count.children} ${t("clipsBadge")}`
+                        : formatDuration(media?.duration)}
+                    </span>
                     <span>
                       {media?.width && media?.height
                         ? `${media.width}×${media.height}`

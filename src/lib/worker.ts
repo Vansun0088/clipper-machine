@@ -1,4 +1,4 @@
-import { ChildProcess } from "node:child_process";
+import { ChildProcess, spawn } from "node:child_process";
 import { prisma } from "./prisma";
 
 type JobHandler = (
@@ -6,26 +6,63 @@ type JobHandler = (
   registerProcess: (proc: ChildProcess) => void
 ) => Promise<void>;
 
-const activeProcesses = new Map<string, ChildProcess>();
-const cancelledJobs = new Set<string>();
-const handlers = new Map<string, JobHandler>();
+interface WorkerGlobalState {
+  activeProcesses: Map<string, ChildProcess>;
+  cancelledJobs: Set<string>;
+  handlers: Map<string, JobHandler>;
+  isProcessing: boolean;
+  recoveredStale: boolean;
+}
 
-let isProcessing = false;
+const globalForWorker = globalThis as unknown as {
+  __clipperWorker?: WorkerGlobalState;
+};
+
+const state: WorkerGlobalState =
+  globalForWorker.__clipperWorker ??
+  (globalForWorker.__clipperWorker = {
+    activeProcesses: new Map<string, ChildProcess>(),
+    cancelledJobs: new Set<string>(),
+    handlers: new Map<string, JobHandler>(),
+    isProcessing: false,
+    recoveredStale: false,
+  });
+
+export function killProcessTree(proc: ChildProcess | undefined): void {
+  if (!proc) return;
+  if (process.platform === "win32" && proc.pid) {
+    try {
+      const killer = spawn("taskkill", ["/PID", String(proc.pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+      killer.unref();
+      return;
+    } catch {
+      // fall through to proc.kill
+    }
+  }
+  if (!proc.killed) {
+    try {
+      proc.kill("SIGKILL");
+    } catch {
+      // ignore
+    }
+  }
+}
 
 export function registerJobHandler(kind: string, handler: JobHandler): void {
-  handlers.set(kind, handler);
+  state.handlers.set(kind, handler);
 }
 
 export function isJobCancelled(jobId: string): boolean {
-  return cancelledJobs.has(jobId);
+  return state.cancelledJobs.has(jobId);
 }
 
 export async function cancelJob(jobId: string): Promise<void> {
-  cancelledJobs.add(jobId);
-  const proc = activeProcesses.get(jobId);
-  if (proc && !proc.killed) {
-    proc.kill("SIGTERM");
-  }
+  state.cancelledJobs.add(jobId);
+  const proc = state.activeProcesses.get(jobId);
+  killProcessTree(proc);
   await prisma.exportJob.updateMany({
     where: { id: jobId, status: { in: ["queued", "running"] } },
     data: { status: "cancelled", error: "Отменено пользователем" },
@@ -55,10 +92,25 @@ export async function enqueueJob(params: {
 }
 
 export async function processNextJobs(): Promise<void> {
-  if (isProcessing) return;
-  isProcessing = true;
+  if (state.isProcessing) return;
+  state.isProcessing = true;
 
   try {
+    if (!state.recoveredStale) {
+      state.recoveredStale = true;
+      // Mark orphaned "running" jobs from before a server restart as failed so UI never spins forever
+      await prisma.exportJob.updateMany({
+        where: {
+          status: "running",
+          id: { notIn: Array.from(state.activeProcesses.keys()) },
+        },
+        data: {
+          status: "failed",
+          error: "Задача прервана перезапуском сервера. Запустите снова.",
+        },
+      });
+    }
+
     while (true) {
       const nextJob = await prisma.exportJob.findFirst({
         where: { status: "queued" },
@@ -66,7 +118,7 @@ export async function processNextJobs(): Promise<void> {
       });
 
       if (!nextJob) break;
-      if (cancelledJobs.has(nextJob.id)) {
+      if (state.cancelledJobs.has(nextJob.id)) {
         await prisma.exportJob.update({
           where: { id: nextJob.id },
           data: { status: "cancelled" },
@@ -74,7 +126,7 @@ export async function processNextJobs(): Promise<void> {
         continue;
       }
 
-      const handler = handlers.get(nextJob.kind);
+      const handler = state.handlers.get(nextJob.kind);
       if (!handler) {
         await prisma.exportJob.update({
           where: { id: nextJob.id },
@@ -93,10 +145,10 @@ export async function processNextJobs(): Promise<void> {
 
       try {
         await handler(nextJob.id, (proc) => {
-          activeProcesses.set(nextJob.id, proc);
+          state.activeProcesses.set(nextJob.id, proc);
         });
       } catch (err) {
-        if (!cancelledJobs.has(nextJob.id)) {
+        if (!state.cancelledJobs.has(nextJob.id)) {
           const message = err instanceof Error ? err.message : String(err);
           await prisma.exportJob.update({
             where: { id: nextJob.id },
@@ -104,11 +156,11 @@ export async function processNextJobs(): Promise<void> {
           });
         }
       } finally {
-        activeProcesses.delete(nextJob.id);
-        cancelledJobs.delete(nextJob.id);
+        state.activeProcesses.delete(nextJob.id);
+        state.cancelledJobs.delete(nextJob.id);
       }
     }
   } finally {
-    isProcessing = false;
+    state.isProcessing = false;
   }
 }

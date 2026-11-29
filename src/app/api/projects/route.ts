@@ -3,8 +3,10 @@ import { prisma } from "@/lib/prisma";
 
 export async function GET() {
   const projects = await prisma.project.findMany({
+    where: { parentProjectId: null },
     orderBy: { updatedAt: "desc" },
     include: {
+      _count: { select: { children: true } },
       media: {
         where: { role: { in: ["source", "proxy"] } },
         orderBy: { createdAt: "asc" },

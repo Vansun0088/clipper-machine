@@ -1,6 +1,6 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import glob
+import html
 import json
 import math
 import os
@@ -240,10 +240,40 @@ def parse_vtt_time(ts: str) -> float:
     return 0.0
 
 
-def parse_vtt_file(vtt_path: str) -> list[dict]:
+def run_cmd_safe(cmd: list[str], timeout_sec: int) -> tuple[int, str, str]:
+    """Run external CLI without inherited stdin; kill full Windows process tree on timeout."""
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout_sec)
+        return proc.returncode or 0, out or "", err or ""
+    except subprocess.TimeoutExpired:
+        if os.name == "nt" and proc.pid:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        else:
+            proc.kill()
+        try:
+            proc.communicate(timeout=3)
+        except Exception:
+            pass
+        return -1, "", "timeout"
+
+
+def parse_vtt_text(vtt_content: str) -> list[dict]:
     cues: list[dict] = []
-    with open(vtt_path, "r", encoding="utf-8", errors="ignore") as f:
-        lines = f.readlines()
+    lines = vtt_content.splitlines()
 
     i = 0
     while i < len(lines):
@@ -255,38 +285,92 @@ def parse_vtt_file(vtt_path: str) -> list[dict]:
             i += 1
             text_lines = []
             while i < len(lines) and lines[i].strip():
-                clean = re.sub(r"<[^>]+>", "", lines[i].strip())
+                clean = html.unescape(re.sub(r"<[^>]+>", "", lines[i].strip()))
+                clean = re.sub(r"(?:>>|\[\s*__\s*\])", "", clean).strip()
                 if clean:
                     text_lines.append(clean)
                 i += 1
             text = " ".join(text_lines).strip()
-            if text:
+            if text and (not cues or cues[-1]["text"] != text):
                 cues.append({"start": start, "end": end, "text": text})
         else:
             i += 1
     return cues
 
 
-def analyze_youtube(url: str, workdir: str, cfg: dict) -> tuple[float, list[dict]]:
+def _pick_youtube_vtt_url(meta: dict) -> str | None:
+    orig_lang = str(meta.get("language") or "").split("-")[0].lower()
+    pref_langs = [l for l in [orig_lang, "ru", "en", "uk"] if l]
+
+    for field in ("subtitles", "automatic_captions"):
+        tracks_map = meta.get(field) or {}
+        if not isinstance(tracks_map, dict):
+            continue
+        # Match exact or prefix (e.g. en-orig, en-US, ru)
+        ordered_keys: list[str] = []
+        for pl in pref_langs:
+            for k in tracks_map.keys():
+                kl = k.lower()
+                if (kl == pl or kl.startswith(f"{pl}-")) and k not in ordered_keys:
+                    ordered_keys.append(k)
+        for k in ordered_keys:
+            fmts = tracks_map.get(k) or []
+            if not isinstance(fmts, list):
+                continue
+            for f in fmts:
+                if isinstance(f, dict) and f.get("ext") == "vtt" and f.get("url"):
+                    return str(f["url"])
+    return None
+
+
+def analyze_youtube(url: str, _workdir: str, cfg: dict) -> tuple[float, list[dict]]:
     emit_progress(15, "metadata")
-    meta_proc = subprocess.run(
-        ["yt-dlp", "--skip-download", "--dump-json", "--no-playlist", url],
-        capture_output=True,
-        text=True,
-        timeout=45,
+    # Strip &t=... / &list=... query noise so single video metadata resolves cleanly
+    rc, stdout, _ = run_cmd_safe(
+        [
+            "yt-dlp",
+            "--skip-download",
+            "--dump-json",
+            "--no-playlist",
+            "--no-warnings",
+            "--socket-timeout",
+            "10",
+            "--extractor-args",
+            "youtube:skip=dash,hls",
+            url,
+        ],
+        timeout_sec=25,
     )
     duration = 0.0
     heatmap: list[dict] = []
-    if meta_proc.returncode == 0 and meta_proc.stdout.strip():
+    meta: dict = {}
+    if rc == 0 and stdout.strip():
         try:
-            meta = json.loads(meta_proc.stdout.splitlines()[0])
+            meta = json.loads(stdout.splitlines()[0])
             duration = float(meta.get("duration") or 0.0)
             heatmap = meta.get("heatmap") or []
         except Exception:
             pass
 
-    emit_progress(30, "heatmap_subs")
+    emit_progress(40, "heatmap_subs")
     candidates: list[dict] = []
+
+    # Fetch VTT directly from URL inside dump-json (0.3s instead of a 2nd 45s yt-dlp call!)
+    cues: list[dict] = []
+    vtt_url = _pick_youtube_vtt_url(meta)
+    if vtt_url:
+        try:
+            req = urllib.request.Request(
+                vtt_url,
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                vtt_body = resp.read().decode("utf-8", errors="ignore")
+            cues = parse_vtt_text(vtt_body)
+        except Exception:
+            cues = []
+
+    emit_progress(65, "heatmap_subs")
 
     if heatmap:
         for h in heatmap:
@@ -294,11 +378,19 @@ def analyze_youtube(url: str, workdir: str, cfg: dict) -> tuple[float, list[dict
             if val >= cfg["heat_thresh"]:
                 st = float(h.get("start_time") or 0.0)
                 en = float(h.get("end_time") or st + 15.0)
+                # On long streams (2h-32h), 1 heatmap bin can be 2-20 min wide; clamp to ~35s around midpoint
+                if en - st > 45.0:
+                    mid = (st + en) / 2.0
+                    clip_st = max(0.0, mid - 15.0)
+                    clip_en = min(duration or mid + 20.0, mid + 20.0)
+                else:
+                    clip_st = max(0.0, st - 4.0)
+                    clip_en = min(duration or en + 12.0, en + 10.0)
                 score = min(100, max(35, int(round(val * 100))))
                 candidates.append(
                     {
-                        "startTime": max(0.0, st - 4.0),
-                        "endTime": min(duration or en + 12.0, en + 10.0),
+                        "startTime": clip_st,
+                        "endTime": clip_en,
                         "score": score,
                         "category": "peak",
                         "title": "Пик пересмотров YouTube",
@@ -307,42 +399,22 @@ def analyze_youtube(url: str, workdir: str, cfg: dict) -> tuple[float, list[dict
                     }
                 )
 
-    sub_prefix = os.path.join(workdir, "yt_sub")
-    subprocess.run(
-        [
-            "yt-dlp",
-            "--skip-download",
-            "--write-auto-subs",
-            "--write-subs",
-            "--sub-lang",
-            "en,ru,uk",
-            "--sub-format",
-            "vtt",
-            "--no-playlist",
-            "-o",
-            sub_prefix,
-            url,
-        ],
-        capture_output=True,
-        timeout=45,
-    )
-
-    vtt_files = glob.glob(f"{sub_prefix}*.vtt")
-    if vtt_files:
-        cues = parse_vtt_file(vtt_files[0])
+    if cues:
         for c in cues:
             txt = c["text"]
-            if HYPE_PATTERNS.search(txt) or re.search(r"\[laughter\]|\[applause\]|\[music\]|!", txt, re.I):
+            if HYPE_PATTERNS.search(txt) or re.search(
+                r"\[laughter\]|\[applause\]|\[music\]|!", txt, re.I
+            ):
                 st = c["start"]
                 en = c["end"]
                 candidates.append(
                     {
                         "startTime": max(0.0, st - 5.0),
-                        "endTime": min(duration or en + 15.0, en + 12.0),
+                        "endTime": min(duration or en + 15.0, en + 15.0),
                         "score": 68,
                         "category": "reaction",
                         "title": txt[:42] + ("..." if len(txt) > 42 else ""),
-                        "reason": f"Эмоция в речи: «{txt[:50]}»",
+                        "reason": f"Эмоция в речи: «{txt[:55]}»",
                         "sourceSignal": "transcript",
                     }
                 )
@@ -476,15 +548,21 @@ def main() -> None:
             emit_progress(15, "metadata")
             duration = fetch_twitch_vod_duration(vod_id)
             if duration <= 0:
-                meta_proc = subprocess.run(
-                    ["yt-dlp", "--skip-download", "--dump-json", "--no-playlist", args.url],
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
+                rc, meta_out, _ = run_cmd_safe(
+                    [
+                        "yt-dlp",
+                        "--skip-download",
+                        "--dump-json",
+                        "--no-playlist",
+                        "--socket-timeout",
+                        "10",
+                        args.url,
+                    ],
+                    timeout_sec=25,
                 )
-                if meta_proc.returncode == 0 and meta_proc.stdout.strip():
+                if rc == 0 and meta_out.strip():
                     try:
-                        duration = float(json.loads(meta_proc.stdout.splitlines()[0]).get("duration") or 0.0)
+                        duration = float(json.loads(meta_out.splitlines()[0]).get("duration") or 0.0)
                     except Exception:
                         pass
             emit_progress(25, "chat")
@@ -496,7 +574,7 @@ def main() -> None:
         if not candidates and (duration <= 0 or duration <= 5400):
             emit_progress(50, "audio_fallback")
             audio_out = os.path.join(args.workdir, "fallback_audio.mp3")
-            dl = subprocess.run(
+            dl_rc, _, _ = run_cmd_safe(
                 [
                     "yt-dlp",
                     "--no-playlist",
@@ -509,10 +587,9 @@ def main() -> None:
                     audio_out,
                     args.url,
                 ],
-                capture_output=True,
-                timeout=180,
+                timeout_sec=120,
             )
-            if dl.returncode == 0 and os.path.exists(audio_out):
+            if dl_rc == 0 and os.path.exists(audio_out):
                 duration, candidates = analyze_audio_rms(audio_out, cfg)
 
     emit_progress(85, "scoring")

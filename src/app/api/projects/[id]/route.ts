@@ -17,6 +17,35 @@ export async function GET(
       overlays: { orderBy: { createdAt: "asc" } },
       highlights: { orderBy: [{ score: "desc" }, { startTime: "asc" }] },
       exportJobs: { orderBy: { createdAt: "desc" }, take: 10 },
+      children: {
+        orderBy: { createdAt: "asc" },
+        select: {
+          id: true,
+          name: true,
+          status: true,
+          settings: true,
+          createdAt: true,
+          media: {
+            where: { role: { in: ["source", "proxy"] } },
+            select: { id: true, role: true, status: true, duration: true, error: true },
+          },
+          exportJobs: {
+            orderBy: { createdAt: "desc" },
+            take: 1,
+            select: { id: true, kind: true, status: true, progress: true, error: true },
+          },
+        },
+      },
+      parent: {
+        select: {
+          id: true,
+          name: true,
+          children: {
+            orderBy: { createdAt: "asc" },
+            select: { id: true, name: true, status: true },
+          },
+        },
+      },
     },
   });
 
@@ -58,7 +87,10 @@ export async function DELETE(
   context: { params: Promise<{ id: string }> }
 ) {
   const { id } = await context.params;
-  const mediaList = await prisma.media.findMany({ where: { projectId: id } });
+  // Include child clip projects' files (they are cascade-deleted with the parent)
+  const mediaList = await prisma.media.findMany({
+    where: { OR: [{ projectId: id }, { project: { parentProjectId: id } }] },
+  });
 
   await prisma.project.delete({ where: { id } });
 

@@ -16,6 +16,11 @@ model Project {
   createdAt     DateTime    @default(now())
   updatedAt     DateTime    @updatedAt
 
+  // Highlight clips are child projects of the analyzed stream (parent is never downloaded)
+  parentProjectId String?
+  parent          Project?  @relation("ProjectChildren", fields: [parentProjectId], references: [id], onDelete: Cascade)
+  children        Project[] @relation("ProjectChildren")
+
   media      Media[]
   clips      Clip[]
   subtitles  Subtitle[]

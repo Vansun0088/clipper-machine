@@ -337,12 +337,36 @@ export function registerMediaJobHandlers(): void {
           "mp4",
           "--download-sections",
           `*${seg.start}-${seg.end}`,
+          "--force-keyframes-at-cuts",
           "-o",
           partOut,
           settings.url,
         ];
 
-        await runProcessWithProgress("yt-dlp", ytArgs, jobId, registerProcess);
+        const segLen = Math.max(1, seg.end - seg.start);
+        let lastSegPct = basePct;
+        await runProcessWithProgress("yt-dlp", ytArgs, jobId, registerProcess, (line) => {
+          // yt-dlp + --force-keyframes-at-cuts streams ffmpeg "time=HH:MM:SS.xx" lines
+          const tm = line.match(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/);
+          const dl = line.match(/\[download\]\s+(\d+(?:\.\d+)?)%/);
+          let frac = -1;
+          if (tm) {
+            frac = (Number(tm[1]) * 3600 + Number(tm[2]) * 60 + Number(tm[3])) / segLen;
+          } else if (dl) {
+            frac = Number(dl[1]) / 100;
+          }
+          if (frac >= 0) {
+            const span = 55 / totalSegs;
+            const pct = Math.min(64, Math.round(basePct + Math.min(1, frac) * span));
+            if (pct > lastSegPct + 2) {
+              lastSegPct = pct;
+              void prisma.exportJob.update({
+                where: { id: jobId },
+                data: { progress: pct },
+              });
+            }
+          }
+        });
 
         // Locate actual saved file in tempDir matching part_${i}
         const matched = fs
@@ -422,6 +446,9 @@ export function registerMediaJobHandlers(): void {
         finalPath,
         registerProcess
       );
+    } catch (err) {
+      await markProjectMediaFailed(job.projectId, settings.mediaId, err);
+      throw err;
     } finally {
       try {
         fs.rmSync(tempDir, { recursive: true, force: true });
@@ -430,4 +457,121 @@ export function registerMediaJobHandlers(): void {
       }
     }
   });
+
+  // Cut a highlight range from an already-local source into its own child project
+  registerJobHandler("cut_local_segment", async (jobId, registerProcess) => {
+    const job = await prisma.exportJob.findUnique({ where: { id: jobId } });
+    if (!job) return;
+    const settings = JSON.parse(job.settings) as {
+      mediaId: string;
+      sourceStorageKey: string;
+      start: number;
+      end: number;
+      clipId?: string;
+    };
+
+    try {
+      const srcPath = resolveStoragePath(settings.sourceStorageKey);
+      if (!fs.existsSync(srcPath)) {
+        throw new Error("Исходный файл родительского проекта не найден");
+      }
+      const finalKey = buildStorageKey(
+        "uploads",
+        `${job.projectId}_${settings.mediaId}.mp4`
+      );
+      const finalPath = resolveStoragePath(finalKey);
+      const len = Math.max(1, settings.end - settings.start);
+
+      await prisma.exportJob.update({
+        where: { id: jobId },
+        data: { progress: 10 },
+      });
+
+      let lastPct = 10;
+      await runProcessWithProgress(
+        "ffmpeg",
+        [
+          "-y",
+          "-ss",
+          String(settings.start),
+          "-i",
+          srcPath,
+          "-t",
+          String(len),
+          "-c:v",
+          "libx264",
+          "-preset",
+          "veryfast",
+          "-crf",
+          "18",
+          "-c:a",
+          "aac",
+          "-b:a",
+          "192k",
+          "-movflags",
+          "+faststart",
+          finalPath,
+        ],
+        jobId,
+        registerProcess,
+        (line) => {
+          const tm = line.match(/time=(\d+):(\d+):(\d+(?:\.\d+)?)/);
+          if (!tm) return;
+          const sec = Number(tm[1]) * 3600 + Number(tm[2]) * 60 + Number(tm[3]);
+          const pct = Math.min(64, Math.round(10 + (sec / len) * 54));
+          if (pct > lastPct + 3) {
+            lastPct = pct;
+            void prisma.exportJob.update({
+              where: { id: jobId },
+              data: { progress: pct },
+            });
+          }
+        }
+      );
+
+      await prisma.media.update({
+        where: { id: settings.mediaId },
+        data: { storageKey: finalKey },
+      });
+
+      if (settings.clipId) {
+        const probe = await probeMedia(finalPath);
+        await prisma.clip.update({
+          where: { id: settings.clipId },
+          data: { startTime: 0, endTime: Number((probe.duration || len).toFixed(2)) },
+        });
+      }
+
+      await prepareSourceAndProxy(
+        jobId,
+        job.projectId,
+        settings.mediaId,
+        finalPath,
+        registerProcess
+      );
+    } catch (err) {
+      await markProjectMediaFailed(job.projectId, settings.mediaId, err);
+      throw err;
+    }
+  });
+}
+
+async function markProjectMediaFailed(
+  projectId: string,
+  mediaId: string,
+  err: unknown
+): Promise<void> {
+  const message = err instanceof Error ? err.message : String(err);
+  try {
+    await prisma.media.update({
+      where: { id: mediaId },
+      data: { status: "error", error: message.slice(0, 500) },
+    });
+    await prisma.project.update({
+      where: { id: projectId },
+      data: { status: "error" },
+    });
+  } catch {
+    // project may have been deleted meanwhile
+  }
 }

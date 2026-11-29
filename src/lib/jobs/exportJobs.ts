@@ -6,6 +6,7 @@ import { probeMedia } from "../ffmpeg";
 
 const execFileAsync = promisify(execFile);
 import {
+  buildFfmpegBlurBgFilterComplex,
   buildFfmpegCropFilter,
   getTargetDimensions,
   parseCropSettings,
@@ -506,11 +507,23 @@ export function registerExportJobHandlers(): void {
       pngInputIndices.push(nextInputIdx++);
     }
 
+    const parsedClipCrop = clip ? parseCropSettings(clip.cropSettings) : null;
+    const isBlurBg = Boolean(
+      settings.mode !== "full" &&
+        clip &&
+        sourceMedia.width &&
+        sourceMedia.height &&
+        parsedClipCrop?.fitMode === "blur_bg" &&
+        !isFootageFacecam &&
+        !(facecamInputIdx !== -1 && facecamMedia)
+    );
+
     if (
       customAudioMedia?.storageKey ||
       renderedPngs.length > 0 ||
       facecamInputIdx !== -1 ||
-      isFootageFacecam
+      isFootageFacecam ||
+      isBlurBg
     ) {
       const fcParts: string[] = [];
       let curVideoLabel = "[0:v]";
@@ -586,6 +599,24 @@ export function registerExportJobHandlers(): void {
           curVideoLabel = "[vbase]";
         } else {
           curVideoLabel = "[vsplit]";
+        }
+      } else if (isBlurBg && parsedClipCrop && sourceMedia.width && sourceMedia.height) {
+        fcParts.push(
+          ...buildFfmpegBlurBgFilterComplex(
+            "[0:v]",
+            "[vblur]",
+            sourceMedia.width,
+            sourceMedia.height,
+            targetW,
+            targetH,
+            parsedClipCrop
+          )
+        );
+        if (tempAssPath) {
+          fcParts.push(`[vblur]ass='${escapeFfmpegPath(tempAssPath)}'[vbase]`);
+          curVideoLabel = "[vbase]";
+        } else {
+          curVideoLabel = "[vblur]";
         }
       } else if (filters.length > 0) {
         fcParts.push(`[0:v]${filters.join(",")}[vbase]`);

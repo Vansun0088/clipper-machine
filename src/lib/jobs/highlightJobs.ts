@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { prisma } from "../prisma";
 import { buildStorageKey, resolveStoragePath } from "../storage";
-import { isJobCancelled, registerJobHandler } from "../worker";
+import { isJobCancelled, killProcessTree, registerJobHandler } from "../worker";
 
 interface HighlightItem {
   startTime: number;
@@ -100,19 +100,41 @@ export function registerHighlightJobHandlers(): void {
       const stdout = await new Promise<string>((resolve, reject) => {
         const proc = spawn(/*turbopackIgnore: true*/ pythonBin, args, {
           windowsHide: true,
-          env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+          stdio: ["ignore", "pipe", "pipe"],
+          env: {
+            ...process.env,
+            PYTHONIOENCODING: "utf-8",
+            PYTHONUNBUFFERED: "1",
+          },
         });
         registerProcess(proc);
 
+        let settled = false;
+        const safetyTimer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          killProcessTree(proc);
+          reject(
+            new Error(
+              "Превышено время ожидания анализа (120 сек). Попробуйте другую ссылку."
+            )
+          );
+        }, 120_000);
+
         let out = "";
         let err = "";
+        let stderrBuf = "";
         proc.stdout.on("data", (d: Buffer) => {
-          out += d.toString();
+          out += d.toString("utf8");
         });
         proc.stderr.on("data", (d: Buffer) => {
-          const text = d.toString();
+          const text = d.toString("utf8");
           err += text;
-          for (const line of text.split(/\r?\n/)) {
+          stderrBuf += text;
+          const parts = stderrBuf.split(/\r?\n/);
+          stderrBuf = parts.pop() ?? "";
+          for (const rawLine of parts) {
+            const line = rawLine.trim();
             const match = line.match(/^PROGRESS:(\d+):([a-zA-Z0-9_]+)$/);
             if (match) {
               const pct = Math.min(98, Math.max(5, Number(match[1])));
@@ -124,8 +146,16 @@ export function registerHighlightJobHandlers(): void {
             }
           }
         });
-        proc.on("error", (e) => reject(e));
+        proc.on("error", (e) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(safetyTimer);
+          reject(e);
+        });
         proc.on("close", (code) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(safetyTimer);
           if (isJobCancelled(jobId)) {
             reject(new Error("Отменено пользователем"));
             return;
@@ -135,11 +165,13 @@ export function registerHighlightJobHandlers(): void {
           } else {
             const cleanErr = err
               .split(/\r?\n/)
-              .filter((l) => l.trim() && !l.startsWith("PROGRESS:"))
+              .filter((l) => l.trim() && !l.trim().startsWith("PROGRESS:"))
               .join(" ")
               .trim();
             reject(
-              new Error(`Ошибка анализа (${code}): ${cleanErr.slice(-400) || "Неизвестная ошибка"}`)
+              new Error(
+                `Ошибка анализа (${code}): ${cleanErr.slice(-400) || "Неизвестная ошибка"}`
+              )
             );
           }
         });

@@ -20,6 +20,7 @@ interface ProjectRow {
   name: string;
   status: string;
   updatedAt: string;
+  _count?: { children: number };
   media: Array<{
     duration: number | null;
     width: number | null;
@@ -144,6 +145,11 @@ export default function ProjectsPage() {
                         >
                           <Film className="w-4 h-4 text-violet-400 shrink-0" />
                           <span>{p.name}</span>
+                          {p._count && p._count.children > 0 && (
+                            <span className="text-[11px] px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300">
+                              {p._count.children} {t("clipsBadge")}
+                            </span>
+                          )}
                         </Link>
                       )}
                     </td>
